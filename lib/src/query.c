@@ -262,6 +262,25 @@ typedef struct {
 
 typedef Array(AnalysisState *) AnalysisStateSet;
 
+/*
+ * AnalysisSuccessor - A state that the parse table can move to from a given
+ * state, along with the symbol that moves it there. Query analysis visits
+ * the same parse states many times, so the successors of each state are
+ * computed once, when the state is first visited, rather than by walking
+ * all of the state's lookahead symbols on every visit.
+ */
+typedef struct {
+  TSSymbol symbol;
+  TSStateId state;
+  bool advances_child;
+} AnalysisSuccessor;
+
+typedef struct {
+  uint32_t offset;
+  uint16_t count;
+  bool computed;
+} AnalysisSuccessorRange;
+
 typedef struct {
   AnalysisStateSet states;
   AnalysisStateSet next_states;
@@ -269,6 +288,8 @@ typedef struct {
   AnalysisStateSet state_pool;
   Array(uint16_t) final_step_indices;
   Array(TSSymbol) finished_parent_symbols;
+  Array(AnalysisSuccessor) successors;
+  AnalysisSuccessorRange *successor_ranges;
   bool did_abort;
 } QueryAnalysis;
 
@@ -289,6 +310,8 @@ typedef struct {
   TSSymbol symbol;
   Array(TSStateId) start_states;
   Array(AnalysisSubgraphNode) nodes;
+  // One bit per parse state, set when the state appears in `nodes`.
+  uint8_t *node_states;
 } AnalysisSubgraph;
 
 typedef Array(AnalysisSubgraph) AnalysisSubgraphArray;
@@ -1184,7 +1207,7 @@ static inline void analysis_state_set__delete(AnalysisStateSet *self) {
  * QueryAnalyzer
  ****************/
 
-static inline QueryAnalysis query_analysis__new(void) {
+static inline QueryAnalysis query_analysis__new(const TSLanguage *language) {
   return (QueryAnalysis) {
     .states = array_new(),
     .next_states = array_new(),
@@ -1192,6 +1215,8 @@ static inline QueryAnalysis query_analysis__new(void) {
     .state_pool = array_new(),
     .final_step_indices = array_new(),
     .finished_parent_symbols = array_new(),
+    .successors = array_new(),
+    .successor_ranges = ts_calloc(language->state_count, sizeof(AnalysisSuccessorRange)),
     .did_abort = false,
   };
 }
@@ -1203,6 +1228,56 @@ static inline void query_analysis__delete(QueryAnalysis *self) {
   analysis_state_set__delete(&self->state_pool);
   array_delete(&self->final_step_indices);
   array_delete(&self->finished_parent_symbols);
+  array_delete(&self->successors);
+  ts_free(self->successor_ranges);
+}
+
+// Get the states that the parse table can move to from the given state. A
+// shift of an extra token leaves the state and the child index unchanged.
+static AnalysisSuccessorRange query_analysis__successors(
+  QueryAnalysis *self,
+  const TSLanguage *language,
+  TSStateId parse_state
+) {
+  AnalysisSuccessorRange *range = &self->successor_ranges[parse_state];
+  if (range->computed) return *range;
+
+  range->offset = self->successors.size;
+  LookaheadIterator lookahead_iterator = ts_language_lookaheads(language, parse_state);
+  while (ts_lookahead_iterator__next(&lookahead_iterator)) {
+    AnalysisSuccessor successor = {
+      .symbol = lookahead_iterator.symbol,
+      .state = parse_state,
+      .advances_child = false,
+    };
+    if (lookahead_iterator.action_count) {
+      const TSParseAction *action = &lookahead_iterator.actions[lookahead_iterator.action_count - 1];
+      if (action->type == TSParseActionTypeShift) {
+        if (!action->shift.extra) {
+          successor.state = action->shift.state;
+          successor.advances_child = true;
+        }
+      } else {
+        continue;
+      }
+    } else if (lookahead_iterator.next_state != 0) {
+      successor.state = lookahead_iterator.next_state;
+      successor.advances_child = true;
+    } else {
+      continue;
+    }
+    array_push(&self->successors, successor);
+  }
+  range->count = (uint16_t)(self->successors.size - range->offset);
+  range->computed = true;
+  return *range;
+}
+
+static inline bool analysis_subgraph__contains_state(
+  const AnalysisSubgraph *self,
+  TSStateId state
+) {
+  return self->node_states[state >> 3] & (1u << (state & 7));
 }
 
 /***********************
@@ -1418,30 +1493,24 @@ static void ts_query__perform_analysis(
 
       // Follow every possible path in the parse table, but only visit states that
       // are part of the subgraph for the current symbol.
-      LookaheadIterator lookahead_iterator = ts_language_lookaheads(self->language, parse_state);
-      while (ts_lookahead_iterator__next(&lookahead_iterator)) {
-        TSSymbol sym = lookahead_iterator.symbol;
+      const AnalysisSuccessorRange successor_range = query_analysis__successors(
+        analysis,
+        self->language,
+        parse_state
+      );
+      for (uint32_t k = 0; k < successor_range.count; k++) {
+        const AnalysisSuccessor parse_successor = *array_get(
+          &analysis->successors,
+          successor_range.offset + k
+        );
+        if (!analysis_subgraph__contains_state(subgraph, parse_successor.state)) continue;
 
+        TSSymbol sym = parse_successor.symbol;
         AnalysisSubgraphNode successor = {
-          .state = parse_state,
+          .state = parse_successor.state,
           .child_index = child_index,
         };
-        if (lookahead_iterator.action_count) {
-          const TSParseAction *action = &lookahead_iterator.actions[lookahead_iterator.action_count - 1];
-          if (action->type == TSParseActionTypeShift) {
-            if (!action->shift.extra) {
-              successor.state = action->shift.state;
-              successor.child_index++;
-            }
-          } else {
-            continue;
-          }
-        } else if (lookahead_iterator.next_state != 0) {
-          successor.state = lookahead_iterator.next_state;
-          successor.child_index++;
-        } else {
-          continue;
-        }
+        if (parse_successor.advances_child) successor.child_index++;
 
         uint32_t node_index;
         array_search_sorted_with(
@@ -1883,6 +1952,12 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
         }
       }
     }
+
+    subgraph->node_states = ts_calloc((self->language->state_count + 7) / 8, sizeof(uint8_t));
+    for (uint32_t j = 0; j < subgraph->nodes.size; j++) {
+      TSStateId state = array_get(&subgraph->nodes, j)->state;
+      subgraph->node_states[state >> 3] |= (uint8_t)(1u << (state & 7));
+    }
   }
 
   #ifdef DEBUG_ANALYZE_QUERY
@@ -1909,7 +1984,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
 
   // For each non-terminal pattern, determine if the pattern can successfully match,
   // and identify all of the possible children within the pattern where matching could fail.
-  QueryAnalysis analysis = query_analysis__new();
+  QueryAnalysis analysis = query_analysis__new(self->language);
   for (uint32_t i = 0; i < parent_step_indices.size; i++) {
     uint16_t parent_step_index = *array_get(&parent_step_indices, i);
     uint16_t parent_depth = array_get(&self->steps, parent_step_index)->depth;
@@ -2164,6 +2239,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
   for (uint32_t i = 0; i < subgraphs.size; i++) {
     array_delete(&array_get(&subgraphs, i)->start_states);
     array_delete(&array_get(&subgraphs, i)->nodes);
+    ts_free(array_get(&subgraphs, i)->node_states);
   }
   array_delete(&subgraphs);
   query_analysis__delete(&analysis);
